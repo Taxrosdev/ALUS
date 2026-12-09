@@ -161,12 +161,17 @@ impl Puller {
 
     async fn download_blob(self, blob: BlobRef, downloaded: Arc<AtomicU64>) -> crate::Result<()> {
         // Try clone, if not continue
-        if let Some(old_cas) = self.clone_from.clone()
-            && blob
-                .try_clone(&old_cas.blobs_path, &self.repo.blobs_path)
-                .await
-                .is_ok()
-        {
+        let cloned = if let Some(old_cas) = self.clone_from.clone() {
+            matches!(
+                blob.try_clone(&old_cas.blobs_path, &self.repo.blobs_path)
+                    .await,
+                Ok(true)
+            )
+        } else {
+            false
+        };
+
+        if cloned {
             downloaded.fetch_add(blob.size, Ordering::Relaxed);
         } else {
             // Actually download
