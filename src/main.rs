@@ -32,10 +32,18 @@ enum Commands {
     /// Permanently switches to a branch.
     Switch {
         pointer: String,
+        /// Clone from existing Blobs/Trees locally, if exists.
+        /// Useful for installers.
+        #[arg(long)]
+        clone_from: Option<PathBuf>,
     },
     /// Checks out *one time only*. Useful for inspecting a commit/branch in development.
     Checkout {
         pointer: String,
+        /// Clone from existing Blobs/Trees locally, if exists.
+        /// Useful for installers.
+        #[arg(long)]
+        clone_from: Option<PathBuf>,
     },
     /// Refreshes to the latest branch/commit and switches to it.
     /// TLDR: Updates your computer!
@@ -47,10 +55,18 @@ enum Commands {
         #[arg(long)]
         clone_from: Option<PathBuf>,
     },
-    Commit,
+    Commit {
+        /// Automatically sets a branch to this commit.
+        #[arg(long)]
+        branch: Option<String>,
+    },
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
+    },
+    Branch {
+        name: String,
+        new_value: Option<String>,
     },
 }
 
@@ -68,7 +84,7 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let repo_path = args.repo.unwrap_or_else(|| PathBuf::from("/.alus"));
     let usr_path = args.usr.unwrap_or_else(|| PathBuf::from("/usr"));
-    let mut repo = Repo::new(repo_path).await?;
+    let repo = Arc::new(Repo::new(repo_path).await?);
 
     match args.command {
         Commands::Update => {
@@ -87,29 +103,79 @@ async fn main() -> Result<()> {
             let commit = resolve_pointer_remote(&repo, branch, packfile_downloader.clone()).await?;
 
             // Pull
-            let tree_puller = Puller::new(
-                Arc::new(repo.clone()),
-                blob_downloader,
-                packfile_downloader,
-                None,
-            );
+            let tree_puller = Puller::new(repo.clone(), blob_downloader, packfile_downloader, None);
             tree_puller.download_commit(&commit, false).await?;
 
             // Switch/Checkout
             commit.deploy(&repo, usr_path, &PathBuf::from("/")).await?;
         }
         Commands::Switch {
-            pointer: pointer_str,
+            pointer,
+            clone_from,
         } => {
-            let commit = resolve_pointer(&repo, pointer_str.clone()).await?;
+            let remote = get_remote(&repo)?;
+            let clone_from = match clone_from {
+                Some(path) => Some(Arc::new(Repo::new(path).await?)),
+                None => None,
+            };
 
+            let downloader = Arc::new(ReqwestDownloader::new(
+                &(remote.to_string() + "objects"),
+                &(remote.to_string() + "blobs"),
+                remote.into(),
+            ));
+            let packfile_downloader =
+                Arc::new(PackfileDownloader::from_downloader(downloader.clone()));
+            let tree_puller = Puller::new(
+                repo.clone(),
+                downloader,
+                packfile_downloader.clone(),
+                clone_from,
+            );
+
+            // Resolve
+            let commit =
+                resolve_pointer_remote(&repo, pointer.clone(), packfile_downloader.clone()).await?;
+
+            // Download
+            tree_puller.download_commit(&commit, false).await?;
+
+            // Deploy
             commit.deploy(&repo, usr_path, &PathBuf::from("/")).await?;
 
-            repo.config.set_current_branch(pointer_str)?;
+            // Keep
+            repo.config.clone().set_current_branch(pointer)?;
         }
-        Commands::Checkout { pointer } => {
-            let commit = resolve_pointer(&repo, pointer.clone()).await?;
+        Commands::Checkout {
+            pointer,
+            clone_from,
+        } => {
+            let remote = get_remote(&repo)?;
+            let clone_from = match clone_from {
+                Some(path) => Some(Arc::new(Repo::new(path).await?)),
+                None => None,
+            };
 
+            let downloader = Arc::new(ReqwestDownloader::new(
+                &(remote.to_string() + "objects"),
+                &(remote.to_string() + "blobs"),
+                remote.into(),
+            ));
+            let packfile_downloader =
+                Arc::new(PackfileDownloader::from_downloader(downloader.clone()));
+            let tree_puller = Puller::new(
+                repo.clone(),
+                downloader,
+                packfile_downloader.clone(),
+                clone_from,
+            );
+            // Resolve
+            let commit = resolve_pointer_remote(&repo, pointer, packfile_downloader).await?;
+
+            // Download
+            tree_puller.download_commit(&commit, false).await?;
+
+            // Deploy
             commit.deploy(&repo, usr_path, &PathBuf::from("/")).await?;
         }
         Commands::Pull {
@@ -133,15 +199,18 @@ async fn main() -> Result<()> {
             let commit =
                 resolve_pointer_remote(&repo, pointer, packfile_downloader.clone()).await?;
 
-            let tree_puller =
-                Puller::new(Arc::new(repo), downloader, packfile_downloader, clone_from);
+            let tree_puller = Puller::new(repo, downloader, packfile_downloader, clone_from);
 
             tree_puller.download_commit(&commit, false).await?;
         }
-        Commands::Commit => {
+        Commands::Commit { branch } => {
             let commit = Commit::create(&repo, &usr_path).await?;
 
             logging::log("Created commit ".to_string() + &commit.hash()?);
+
+            if let Some(branch_name) = branch {
+                Branch::set(&repo, branch_name, commit.hash()?).await?;
+            }
         }
         Commands::Config { command } => match command {
             ConfigCommand::Remote { url } => match url {
@@ -170,29 +239,18 @@ async fn main() -> Result<()> {
                 None => logging::log(repo.config.current_branch().unwrap_or("".to_string())),
             },
         },
+        Commands::Branch { name, new_value } => {
+            if let Some(target) = new_value {
+                Branch::set(&repo, name, target).await?;
+            } else {
+                match Branch::get(&repo, name).await? {
+                    None => logging::log("Branch not found. Try pulling first."),
+                    Some(target) => logging::log(target.target),
+                }
+            }
+        }
     }
     Ok(())
-}
-
-async fn resolve_pointer(repo: &Repo, pointer: String) -> Result<Commit> {
-    Ok(match repo.config.remote() {
-        Some(remote) => {
-            let downloader = Arc::new(ReqwestDownloader::new(
-                &(remote.to_string() + "objects"),
-                &(remote.to_string() + "blobs"),
-                remote.clone().into(),
-            ));
-            resolve_pointer_remote(repo, pointer, downloader).await?
-        }
-        None => resolve_pointer_local(repo, pointer).await?,
-    })
-}
-
-async fn resolve_pointer_local(repo: &Repo, pointer: String) -> alus::Result<Commit> {
-    match Pointer::resolve_local(repo, pointer.clone()).await? {
-        Some(pointer) => Ok(pointer.get_commit(repo).await?),
-        None => Err(alus::Error::PointerNotFound(pointer)),
-    }
 }
 
 async fn resolve_pointer_remote(
