@@ -61,7 +61,8 @@ impl Commit {
         logging::debug("Loaded hooks");
         for hook in hooks {
             logging::log(&hook.description);
-            hook.run(usr_staging_path.clone(), sysroot).await?;
+            hook.run(usr_staging_path.clone(), sysroot, &self.hash()?)
+                .await?;
         }
         logging::debug("Finished hooks");
 

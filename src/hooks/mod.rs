@@ -30,8 +30,9 @@ pub struct Hook {
 }
 
 impl Hook {
-    pub async fn run(&self, usr: PathBuf, host_sysroot: &Path) -> crate::Result<()> {
+    pub async fn run(&self, usr: PathBuf, host_sysroot: &Path, hash: &str) -> crate::Result<()> {
         let mut sandbox = SandboxInstance::prepare(usr, host_sysroot).await?;
+        sandbox.env.insert("ALUS_COMMIT_HASH".into(), hash.into());
 
         for (path, permission) in self.permissions.iter() {
             let read_only = match permission {

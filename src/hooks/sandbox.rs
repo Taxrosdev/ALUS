@@ -11,6 +11,8 @@ use nix::{
     unistd::pivot_root,
 };
 use std::{
+    collections::HashMap,
+    ffi::OsString,
     io,
     os::unix::fs::symlink,
     path::{Path, PathBuf},
@@ -29,6 +31,7 @@ pub struct SandboxInstance {
     usr: PathBuf,
     usr_read_only: bool,
     host_sysroot: PathBuf,
+    pub env: HashMap<OsString, OsString>,
 }
 
 impl SandboxInstance {
@@ -43,6 +46,7 @@ impl SandboxInstance {
             usr,
             usr_read_only: true,
             host_sysroot: host_sysroot.to_path_buf(),
+            env: HashMap::new(),
         };
 
         Ok(instance)
@@ -62,6 +66,7 @@ impl SandboxInstance {
             .arg(exec)
             .env_clear()
             .env("PATH", "/usr/bin")
+            .envs(&self.env)
             .output()?;
 
         logging::hook(&output);
